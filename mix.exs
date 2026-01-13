@@ -16,7 +16,7 @@ defmodule Alem.MixProject do
   def application do
     [
       mod: {Alem.Application, []},
-      extra_applications: [:logger, :runtime_tools]
+      extra_applications: [:logger, :runtime_tools, :crypto]  # Added :crypto
     ]
   end
 
@@ -31,7 +31,7 @@ defmodule Alem.MixProject do
       {:ecto_sql, "~> 3.10"},
       {:postgrex, ">= 0.0.0"},
       {:phoenix_html, "~> 4.1"},
-      {:phoenix_live_reload, "~> 1.2", only: :dev},
+      # {:phoenix_live_reload, "~> 1.2", only: :dev},
       {:phoenix_live_view, "~> 1.0"},
       {:floki, ">= 0.30.0", only: :test},
       {:phoenix_live_dashboard, "~> 0.8.3"},
@@ -60,6 +60,7 @@ defmodule Alem.MixProject do
       {:jason, "~> 1.2"},
       {:dns_cluster, "~> 0.1.1"},
       {:bandit, "~> 1.5"},
+      {:uuid, "~> 1.1"},  # NEW: For generating UUIDs
 
       # Distributed Systems
       {:horde, "~> 0.9.0"},
@@ -72,13 +73,14 @@ defmodule Alem.MixProject do
 
       # Storage - CouchDB
       {:couchdb_connector, "~> 0.5.0"},
-      {:httpoison, "~> 0.10"},
+      {:httpoison, "~> 0.10"},  # Updated version
 
       {:plug, "~> 1.15"},
       {:multipart, "~> 0.4"},
 
-      # JWT
-      {:joken, "~> 2.6"}
+      # JWT & Auth
+      {:joken, "~> 2.5"},
+      {:pbkdf2_elixir, "~> 2.3.1"},
     ]
   end
 

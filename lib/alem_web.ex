@@ -30,6 +30,9 @@ defmodule AlemWeb do
     end
   end
 
+  @spec channel() ::
+          {:use, [{:context, AlemWeb} | {:end_of_expression, [...]} | {:imports, [...]}, ...],
+           [{:__aliases__, [...], [...]}, ...]}
   def channel do
     quote do
       use Phoenix.Channel

@@ -1,6 +1,6 @@
 defmodule Alem.Namespace.DataRouter do
   @moduledoc """
-  Data Router - Multi-Backend Storage Coordination
+  Data Router with CAS (Content-Addressable Storage) support.
   """
 
   use GenServer
@@ -8,6 +8,7 @@ defmodule Alem.Namespace.DataRouter do
 
   alias Alem.Namespace.Registry
   alias Alem.Storage.{ObjectStore, DocumentStore, RelationalStore}
+  alias Alem.CAS.{HashCalculator, Deduplicator}
 
   defstruct [
     :user_id,
@@ -44,10 +45,6 @@ defmodule Alem.Namespace.DataRouter do
     GenServer.call(Registry.lookup!(user_id, :data_router), {:search, query, opts})
   end
 
-  def sync(user_id, source, opts \\ []) do
-    GenServer.cast(Registry.lookup!(user_id, :data_router), {:sync, source, opts})
-  end
-
   def stats(user_id) do
     GenServer.call(Registry.lookup!(user_id, :data_router), :stats)
   end
@@ -56,9 +53,9 @@ defmodule Alem.Namespace.DataRouter do
 
   @impl true
   def init({user_id, tenant_id, config}) do
-    Logger.info("[DataRouter:#{tenant_id}/#{user_id}] Starting data router")
+    Logger.info("[DataRouter:#{tenant_id}/#{user_id}] Starting data router with CAS")
 
-    database_name = "alem_#{tenant_id}_#{user_id}"
+    database_name = "alem_#{tenant_id}_#{String.slice(user_id, 0..7)}"
     DocumentStore.ensure_database(database_name)
 
     state = %__MODULE__{
@@ -67,11 +64,12 @@ defmodule Alem.Namespace.DataRouter do
       config: config,
       storage_config: Map.merge(config.storage, %{
         couchdb_database: database_name,
-        s3_prefix: "tenant/#{tenant_id}/#{user_id}/"
+        s3_prefix: "cas/#{tenant_id}/"
       }),
       stats: %{
         documents_ingested: 0,
         bytes_stored: 0,
+        bytes_saved_by_dedup: 0,
         last_sync: nil
       }
     }
@@ -81,13 +79,15 @@ defmodule Alem.Namespace.DataRouter do
 
   @impl true
   def handle_call({:ingest, document}, _from, state) do
-    case do_ingest(state, document) do
-      {:ok, doc_id} ->
+    case do_ingest_with_cas(state, document) do
+      {:ok, doc_id, deduplicated, bytes_saved} ->
         new_stats = %{state.stats |
           documents_ingested: state.stats.documents_ingested + 1,
-          bytes_stored: state.stats.bytes_stored + byte_size(document.content)
+          bytes_stored: state.stats.bytes_stored + byte_size(document.content),
+          bytes_saved_by_dedup: state.stats.bytes_saved_by_dedup + bytes_saved
         }
-        {:reply, {:ok, doc_id}, %{state | stats: new_stats}}
+
+        {:reply, {:ok, doc_id, deduplicated}, %{state | stats: new_stats}}
 
       {:error, reason} = error ->
         Logger.error("[DataRouter:#{state.user_id}] Ingest failed: #{inspect(reason)}")
@@ -124,74 +124,69 @@ defmodule Alem.Namespace.DataRouter do
     {:reply, {:ok, state.stats}, state}
   end
 
-  @impl true
-  def handle_cast({:sync, source, opts}, state) do
-    Task.start(fn -> do_sync(state, source, opts) end)
-    {:noreply, %{state | stats: %{state.stats | last_sync: DateTime.utc_now()}}}
-  end
+  # Private Implementation with CAS
 
-  # Private Implementation
-
-  defp do_ingest(state, document) do
+  defp do_ingest_with_cas(state, document) do
     user_id = state.user_id
     tenant_id = state.tenant_id
-    doc_id = generate_document_id()
+    doc_id = UUID.uuid4()
 
-    Logger.info("[DataRouter:#{tenant_id}/#{user_id}] Starting ingestion for #{document.filename}")
+    Logger.info("[DataRouter:#{tenant_id}/#{user_id}] Starting CAS ingestion for #{document.filename}")
 
-    with :ok <- validate_document(document),
-         {:ok, object_key} <- store_raw_file(state, doc_id, document),
-         {:ok, extracted} <- extract_content(document),
-         {:ok, _couch_rev} <- store_document_record(state, doc_id, document, extracted, object_key),
-         {:ok, _pg_record} <- create_search_record(state, doc_id, document, extracted) do
-      Logger.info("[DataRouter:#{tenant_id}/#{user_id}] ✅ Successfully ingested document #{doc_id}")
-      {:ok, doc_id}
-    else
-      {:error, reason} = error ->
-        Logger.error("[DataRouter:#{tenant_id}/#{user_id}] ❌ Ingestion failed: #{inspect(reason)}")
-        error
+    # Calculate content hash
+    content_hash = HashCalculator.calculate_hash(document.content)
+    file_size = byte_size(document.content)
+
+    # Check for deduplication
+    case Deduplicator.find_existing(tenant_id, content_hash) do
+      {:ok, existing_doc} ->
+        # Deduplicated - reuse existing storage
+        Logger.info("[DataRouter:#{tenant_id}/#{user_id}] ✅ Deduplication hit! Saved #{file_size} bytes")
+
+        # Increment reference count
+        Deduplicator.increment_reference_count(content_hash)
+
+        # Create new document record with same storage_key
+        create_deduplicated_record(state, doc_id, document, content_hash, existing_doc.storage_key, file_size)
+        {:ok, doc_id, true, file_size}
+
+      :not_found ->
+        # New content - upload to S3
+        Logger.info("[DataRouter:#{tenant_id}/#{user_id}] New content, uploading...")
+
+       case store_new_content(state, document, content_hash, file_size) do
+          {:ok, storage_key} ->
+            create_document_record(state, doc_id, document, content_hash, storage_key, file_size)
+            {:ok, doc_id, false, 0}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
     end
   end
 
-  defp validate_document(%{filename: f, content: c}) when is_binary(f) and is_binary(c) do
-    :ok
-  end
-  defp validate_document(_), do: {:error, :invalid_document}
-
-  defp store_raw_file(state, doc_id, document) do
+  defp store_new_content(state, document, content_hash, file_size) do
     bucket = Application.get_env(:alem, :file_storage)[:bucket]
-    prefix = state.storage_config.s3_prefix
-    key = "#{prefix}documents/#{doc_id}/#{document.filename}"
 
-    case ObjectStore.put(bucket, key, document.content, %{
+    # CAS path: cas/{tenant}/{prefix}/{hash}/{filename}
+    prefix = String.slice(content_hash, 0, 2)
+    storage_key = "cas/#{state.tenant_id}/#{prefix}/#{content_hash}/#{document.filename}"
+
+    case ObjectStore.put(bucket, storage_key, document.content, %{
       content_type: document[:content_type] || "application/octet-stream",
-      metadata: %{"original_filename" => document.filename, "tenant_id" => state.tenant_id}
+      metadata: %{
+        "tenant_id" => state.tenant_id,
+        "content_hash" => content_hash,
+        "original_filename" => document.filename,
+        "file_size" => file_size
+      }
     }) do
-      :ok -> {:ok, key}
+      :ok -> {:ok, storage_key}
       error -> error
     end
   end
 
-  defp extract_content(document) do
-    text = case document[:content_type] do
-      "text/plain" -> document.content
-      "text/" <> _ -> document.content
-      _ -> "Binary content: #{document.filename}"
-    end
-
-    {:ok, %{
-      text: text,
-      metadata: %{
-        word_count: String.split(text, ~r/\s+/) |> length(),
-        char_count: String.length(text),
-        language: "en"
-      }
-    }}
-  end
-
-  defp store_document_record(state, doc_id, document, extracted, object_key) do
-    db = state.storage_config.couchdb_database
-
+  defp create_document_record(state, doc_id, document, content_hash, storage_key, file_size) do
     doc = %{
       "_id" => doc_id,
       "type" => "document",
@@ -199,30 +194,49 @@ defmodule Alem.Namespace.DataRouter do
       "user_id" => state.user_id,
       "filename" => document.filename,
       "content_type" => document[:content_type],
-      "object_key" => object_key,
-      "extracted_text" => extracted.text,
-      "metadata" => Map.merge(document[:metadata] || %{}, extracted.metadata),
+      "content_hash" => content_hash,
+      "storage_key" => storage_key,
+      "file_size_bytes" => file_size,
+      "reference_count" => 1,
+      "extracted_text" => extract_text(document),
+      "metadata" => document[:metadata] || %{},
       "status" => "completed",
       "created_at" => DateTime.utc_now() |> DateTime.to_iso8601(),
       "updated_at" => DateTime.utc_now() |> DateTime.to_iso8601()
     }
 
-    DocumentStore.put(db, doc)
-  end
+    DocumentStore.put(state.storage_config.couchdb_database, doc)
 
-  defp create_search_record(state, doc_id, document, extracted) do
+    # Also store in PostgreSQL for search
     RelationalStore.insert(:documents, %{
       id: doc_id,
       tenant_id: state.tenant_id,
       user_id: state.user_id,
       filename: document.filename,
       content_type: document[:content_type],
-      text_content: extracted.text,
+      content_hash: content_hash,
+      storage_key: storage_key,
+      file_size_bytes: file_size,
+      text_content: extract_text(document),
       metadata: document[:metadata] || %{},
       status: "completed",
+      reference_count: 1,
       inserted_at: DateTime.utc_now(),
       updated_at: DateTime.utc_now()
     })
+  end
+
+  defp create_deduplicated_record(state, doc_id, document, content_hash, storage_key, file_size) do
+    # Same as create_document_record but with existing storage_key
+    create_document_record(state, doc_id, document, content_hash, storage_key, file_size)
+  end
+
+  defp extract_text(document) do
+    case document[:content_type] do
+      "text/plain" -> document.content
+      "text/" <> _ -> document.content
+      _ -> ""
+    end
   end
 
   defp do_list_documents(state, opts) do
@@ -239,13 +253,12 @@ defmodule Alem.Namespace.DataRouter do
 
     case DocumentStore.get(db, document_id) do
       {:ok, doc} ->
-        # Verify tenant isolation
         if doc["tenant_id"] != state.tenant_id do
           {:error, :unauthorized}
         else
           doc = if opts[:include_content] do
             bucket = Application.get_env(:alem, :file_storage)[:bucket]
-            case ObjectStore.get(bucket, doc["object_key"]) do
+            case ObjectStore.get(bucket, doc["storage_key"]) do
               {:ok, content} -> Map.put(doc, "raw_content", content)
               _ -> doc
             end
@@ -265,14 +278,30 @@ defmodule Alem.Namespace.DataRouter do
     bucket = Application.get_env(:alem, :file_storage)[:bucket]
 
     with {:ok, doc} <- DocumentStore.get(db, document_id),
-         :ok <- if(doc["tenant_id"] != state.tenant_id, do: {:error, :unauthorized}, else: :ok),
-         :ok <- ObjectStore.delete(bucket, doc["object_key"]),
-         :ok <- DocumentStore.delete(db, document_id, doc["_rev"]),
-         :ok <- RelationalStore.delete(:documents, document_id) do
+         :ok <- verify_tenant(doc["tenant_id"], state.tenant_id),
+         {:ok, delete_action, _} <- Deduplicator.decrement_reference_count(document_id) do
+
+      # Delete from CouchDB
+      DocumentStore.delete(db, document_id, doc["_rev"])
+
+      # Delete from PostgreSQL
+      RelationalStore.delete(:documents, document_id)
+
+      # Only delete from S3 if no other references
+      if delete_action == :delete_physical do
+        ObjectStore.delete(bucket, doc["storage_key"])
+        Logger.info("[DataRouter] Deleted physical file: #{doc["storage_key"]}")
+      else
+        Logger.info("[DataRouter] Kept physical file (other references exist)")
+      end
+
       Logger.info("[DataRouter:#{state.tenant_id}/#{state.user_id}] ✅ Deleted document #{document_id}")
       :ok
     end
   end
+
+  defp verify_tenant(doc_tenant_id, state_tenant_id) when doc_tenant_id == state_tenant_id, do: :ok
+  defp verify_tenant(_, _), do: {:error, :unauthorized}
 
   defp do_search(state, query, opts) do
     RelationalStore.search(:documents, query, %{
@@ -280,14 +309,5 @@ defmodule Alem.Namespace.DataRouter do
       user_id: state.user_id,
       limit: opts[:limit] || 20
     })
-  end
-
-  defp do_sync(state, _source, _opts) do
-    Logger.info("[DataRouter:#{state.tenant_id}/#{state.user_id}] Sync completed")
-    :ok
-  end
-
-  defp generate_document_id do
-    "doc_" <> (:crypto.strong_rand_bytes(16) |> Base.url_encode64(padding: false))
   end
 end

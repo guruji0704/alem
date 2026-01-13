@@ -68,9 +68,9 @@ defmodule Alem.Namespace do
   end
 
   @doc "Sync from external source"
-  def sync(user_id, source, opts \\ []) do
-    DataRouter.sync(user_id, source, opts)
-  end
+  # def sync(user_id, source, opts \\ []) do
+  #   DataRouter.sync(user_id, source, opts)
+  # end
 
   # Service Registry
 
@@ -79,7 +79,7 @@ defmodule Alem.Namespace do
     Registry.register(user_id, service_name, pid)
   end
 
-  @doc "Lookup a service"
+  @doc "Lookup a service in the namespace"
   def lookup_service(user_id, service_name) do
     Registry.lookup(user_id, service_name)
   end
